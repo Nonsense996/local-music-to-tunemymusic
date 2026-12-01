@@ -371,7 +371,7 @@
     <div class="picker-box">
       <button class="btn btn-primary" id="pickFolderBtn">选择音乐文件夹</button>
       <input type="file" id="folderInput" webkitdirectory multiple>
-      <p class="format-note">支持格式:MP3 / FLAC / M4A / WAV / OGG,会自动扫描所有子文件夹</p>
+      <p class="format-note">支持格式:MP3 / FLAC / M4A / WAV / OGG,会自动扫描所有子文件夹;只读取标签片段,上千首也能一次扫完</p>
       <div class="browser-warning" id="browserWarning">
         当前浏览器可能不支持"选择整个文件夹",建议使用最新版 Chrome 打开本页面。
       </div>
@@ -718,6 +718,163 @@ const PARSERS = {
   m4a: readMp4Tags,
   wav: readWavTags,
   ogg: readOggTags,
+};
+
+// =====================================================================
+// 分片读取层(大文件夹优化)
+// 标签只占文件里很小一段:MP3 的 ID3 在开头、ID3v1 在末尾 128 字节,
+// FLAC/OGG 的注释块在开头,M4A 的 moov、WAV 的 INFO 块都能按结构定位。
+// 按格式只读需要的片段,不再把整首歌(FLAC/WAV 单首几十 MB)全部读进
+// 内存——以前一次选太多文件时浏览器卡死/崩溃就是整文件读取撑爆内存。
+// 片段不够时逐步扩读,最坏情况退化为读整文件,结果与整文件解析一致。
+// =====================================================================
+async function readSlice(file, start, end) {
+  const buf = await file.slice(start, Math.min(end, file.size)).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+async function readMp3TagsFromFile(file) {
+  const head = await readSlice(file, 0, 10);
+  if (head.length >= 10 && head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33) {
+    // ID3v2:10 字节头 + synchsafe 标示的标签体(带页脚标志时再加 10 字节)
+    const tagTotal = 10 + synchsafe4(head, 6) + ((head[5] & 0x10) ? 10 : 0);
+    const buf = tagTotal > head.length ? await readSlice(file, 0, tagTotal) : head;
+    const tags = readID3v2(buf);
+    if (tags) return tags;
+  }
+  // 回退 ID3v1:固定在文件末尾 128 字节
+  if (file.size >= 128) {
+    const tail = await readSlice(file, file.size - 128, file.size);
+    const tags = readID3v1(tail);
+    if (tags) return tags;
+  }
+  return null;
+}
+
+// 扫描已读入的 FLAC 前缀,判断 Vorbis Comment 块是否已完整包含
+function scanFlacPrefix(buf, isComplete) {
+  if (buf.length < 4) return { state: isComplete ? 'none' : 'more' };
+  if (!(buf[0] === 0x66 && buf[1] === 0x4c && buf[2] === 0x61 && buf[3] === 0x43)) {
+    throw new Error('not-a-flac-file');
+  }
+  let offset = 4;
+  let iterations = 0;
+  while (iterations < 10000) {
+    iterations++;
+    if (offset + 4 > buf.length) return { state: isComplete ? 'none' : 'more' };
+    const header = buf[offset];
+    const isLast = (header & 0x80) !== 0;
+    const blockType = header & 0x7f;
+    const blockSize = (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3];
+    if (offset + 4 + blockSize > buf.length) return { state: isComplete ? 'none' : 'more' };
+    if (blockType === 4) {
+      return { state: 'done', tags: parseVorbisComment(buf.subarray(offset + 4, offset + 4 + blockSize)) };
+    }
+    offset += 4 + blockSize;
+    if (isLast) return { state: 'none' };
+  }
+  return { state: 'none' };
+}
+
+async function readFlacTagsFromFile(file) {
+  let limit = 256 * 1024;
+  while (true) {
+    const buf = await readSlice(file, 0, limit);
+    const complete = buf.length >= file.size;
+    const r = scanFlacPrefix(buf, complete);
+    if (r.state === 'done') return r.tags;
+    if (r.state === 'none' || complete) return null;
+    limit *= 4;
+  }
+}
+
+async function readOggTagsFromFile(file) {
+  let limit = 512 * 1024;
+  while (true) {
+    const buf = await readSlice(file, 0, limit);
+    const tags = readOggTags(buf);
+    if (tags || buf.length >= file.size) return tags;
+    limit *= 4;
+  }
+}
+
+async function readMp4TagsFromFile(file) {
+  // 沿顶层 box 头逐个跳过(不读 mdat 内容),只把 moov 整段读进来解析;
+  // moov 在文件末尾的非 faststart 文件同样适用
+  let offset = 0;
+  while (offset + 8 <= file.size) {
+    const hdr = await readSlice(file, offset, offset + 16);
+    if (hdr.length < 8) break;
+    let size = readU32BE(hdr, 0);
+    const type = String.fromCharCode(hdr[4], hdr[5], hdr[6], hdr[7]);
+    let headerLen = 8;
+    if (size === 1) {
+      if (hdr.length < 16) break;
+      size = readU32BE(hdr, 8) * 4294967296 + readU32BE(hdr, 12);
+      headerLen = 16;
+    } else if (size === 0) {
+      size = file.size - offset;
+    }
+    if (size < headerLen) break;
+    if (type === 'moov') {
+      const buf = await readSlice(file, offset, offset + size);
+      return readMp4Tags(buf);
+    }
+    offset += size;
+  }
+  throw new Error('not-a-valid-mp4-file');
+}
+
+// 解析 WAV 的 LIST 块内容(以 'INFO' 开头),取 INAM/IART/IPRD 子块
+function parseWavInfoData(data) {
+  const map = { INAM: 'title', IART: 'artist', IPRD: 'album' };
+  const result = {};
+  let p = 4;
+  while (p + 8 <= data.length) {
+    const subId = String.fromCharCode(data[p], data[p + 1], data[p + 2], data[p + 3]);
+    const subSize = readU32LE(data, p + 4);
+    const subStart = p + 8;
+    const key = map[subId];
+    if (key && subStart + subSize <= data.length) {
+      result[key] = cleanStr(new TextDecoder('utf-8').decode(data.subarray(subStart, subStart + subSize)));
+    }
+    p = subStart + subSize + (subSize % 2);
+  }
+  return result;
+}
+
+async function readWavTagsFromFile(file) {
+  const head = await readSlice(file, 0, 12);
+  const isRiff = head.length >= 12 &&
+    head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46 &&
+    head[8] === 0x57 && head[9] === 0x41 && head[10] === 0x56 && head[11] === 0x45;
+  if (!isRiff) throw new Error('not-a-wav-file');
+  // 沿 RIFF 块头跳读,只把 LIST 块读进来(音频 data 块不读)
+  let offset = 12;
+  while (offset + 8 <= file.size) {
+    const hdr = await readSlice(file, offset, offset + 8);
+    if (hdr.length < 8) break;
+    const chunkId = String.fromCharCode(hdr[0], hdr[1], hdr[2], hdr[3]);
+    const chunkSize = readU32LE(hdr, 4);
+    if (chunkId === 'LIST' && chunkSize >= 4) {
+      const data = await readSlice(file, offset + 8, offset + 8 + chunkSize);
+      if (data.length >= 4 &&
+          data[0] === 0x49 && data[1] === 0x4e && data[2] === 0x46 && data[3] === 0x4f) {
+        const result = parseWavInfoData(data);
+        if (result.title || result.artist) return result;
+      }
+    }
+    offset += 8 + chunkSize + (chunkSize % 2);
+  }
+  return null;
+}
+
+const FILE_READERS = {
+  mp3: readMp3TagsFromFile,
+  flac: readFlacTagsFromFile,
+  m4a: readMp4TagsFromFile,
+  wav: readWavTagsFromFile,
+  ogg: readOggTagsFromFile,
 };
 
 // =====================================================================
@@ -1127,9 +1284,7 @@ async function runScan(fileList) {
 
     const ext = getExt(file.name);
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const tags = PARSERS[ext](bytes);
+      const tags = await FILE_READERS[ext](file);
       if (tags && tags.title && tags.artist) {
         const key = tags.artist.trim().toLowerCase() + '|' + tags.title.trim().toLowerCase();
         if (!seen.has(key)) {
